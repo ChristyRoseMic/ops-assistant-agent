@@ -1,0 +1,10 @@
+# Ignore Google Cloud credential keys
+zoom-shops-dev.json
+*.json
+
+# Ignore Python virtual environments and caches
+venv/
+.venv/
+__pycache__/
+*.pyc
+chatbot.jsx
