@@ -5,12 +5,13 @@ import google.auth
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 from google.genai import types
-
+from fastapi.middleware.cors import CORSMiddleware
 from google.adk.agents.llm_agent import Agent
 from google.adk.tools.bigquery import BigQueryCredentialsConfig, BigQueryToolset
 from google.adk.tools.skill_toolset import SkillToolset
 from google.adk.skills import load_skill_from_dir
 from google.adk.tools.load_memory_tool import LoadMemoryTool
+from google.adk.tools.preload_memory_tool import  PreloadMemoryTool
 from google.adk.agents.callback_context import CallbackContext
 from google.adk.runners import Runner
 
@@ -27,11 +28,19 @@ AGENT_ENGINE_ID = "4783397299092979712"
 # Initialize FastAPI App
 app = FastAPI(title="Ops Assistant API")
 
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],  # Allows your local React server (or Zoom) to connect
+    allow_credentials=True,
+    allow_methods=["*"],  # Allows POST, GET, OPTIONS, etc.
+    allow_headers=["*"],  # Allows Content-Type and custom auth headers
+)
+
 # Define the structure of the incoming HTTP request
 class ChatRequest(BaseModel):
     message: str
-    session_id: str = "user_123"
-    user_id: str = "user_123"
+    session_id: str = "user-123"
+    user_id: str = "user-123"
 
 # 2. Setup your Memory Generation Callback
 async def generate_memories_callback(callback_context: CallbackContext):
@@ -39,7 +48,7 @@ async def generate_memories_callback(callback_context: CallbackContext):
     if recent_events:
         await callback_context.add_events_to_memory(events=recent_events)
     
-memory_retrieval_tools = [LoadMemoryTool()]
+memory_retrieval_tools = [PreloadMemoryTool()]
 
 # BigQuery Credentials & Toolset Setup
 creds, _ = google.auth.load_credentials_from_file("zoom-shops-dev.json")
@@ -56,17 +65,22 @@ bigquery_toolset = BigQueryToolset(
     ]
 )
 
-skill_path = pathlib.Path(__file__).parent / "skills" / "sales-routing"
-sales_skill = load_skill_from_dir(skill_path)
+skill_path_sales = pathlib.Path(__file__).parent / "skills" / "sales-routing"
+sales_skill = load_skill_from_dir(skill_path_sales)
 sales_toolset = SkillToolset(skills=[sales_skill])
+skill_path_transfer = pathlib.Path(__file__).parent / "skills" / "transfer-data-routing"
+transfer_data_skill = load_skill_from_dir(skill_path_transfer)
+combined_skill_toolset = SkillToolset(skills=[sales_skill,transfer_data_skill])
 
 root_agent = Agent(
     model="gemini-2.5-pro",
     name="bigquery_agent",
     description="You are a helpful operations assistant.",
-    instruction="You can analyse data with access to several BigQuery tools. Make use of those tools to answer the user's questions.",
-    tools=[bigquery_toolset, sales_toolset, *memory_retrieval_tools],
-    after_agent_callback=generate_memories_callback
+    instruction='''You can analyse data with access to several BigQuery tools. 
+    Make use of those tools to answer the user's questions.
+    Always consider the project id to zoom-shops-dev''',
+    tools=[bigquery_toolset,combined_skill_toolset, *memory_retrieval_tools],
+    after_agent_callback=generate_memories_callback,
 )   
 
 # 3. Instantiate Persistent Cloud Services directly through the ADK
@@ -101,17 +115,27 @@ def health_check():
 async def chat_endpoint(request: ChatRequest):
     """The main endpoint your agent will use to communicate."""
     try:
-        # 1. Let Vertex AI generate a valid, compliant session resource name
-        # If your incoming request provides an official numeric session ID, use it. 
-        # Otherwise, create a fresh compliant one.
-        if not request.session_id or request.session_id == "user_123":
+        # 1. Fetch or create a structurally valid Session object instance
+        if not request.session_id or request.session_id == "user-123":
+            # Turn 1: Create an officially managed cloud session resource mapping
             gcp_session = await session_service.create_session(
                 app_name="bigquery_app",
                 user_id=request.user_id
             )
-            active_session_id = gcp_session.id
         else:
-            active_session_id = request.session_id
+            try:
+                # Turn 2+: Hydrate the existing session resource representation back out of Vertex AI
+                gcp_session = await session_service.get_session(
+                    app_name="bigquery_app",
+                    user_id=request.user_id,
+                    session_id=request.session_id
+                )
+            except Exception:
+                # Fallback safety: If an unexpected session drop occurs, generate a new one
+                gcp_session = await session_service.create_session(
+                    app_name="bigquery_app",
+                    user_id=request.user_id
+                )
 
         # 2. Build the structured message payload
         structured_message = types.Content(
@@ -119,10 +143,11 @@ async def chat_endpoint(request: ChatRequest):
             parts=[types.Part.from_text(text=request.message)]
         )
         
-        # 3. Call the runner using the valid active_session_id
+        # 3. CRITICAL ADK FIX: Pass gcp_session.id explicitly, ensuring 
+        # the user_id aligns with the session instantiation configurations.
         event_stream = runner.run_async(
             new_message=structured_message,
-            session_id=active_session_id,  # <--- Pass the valid GCP session ID
+            session_id=gcp_session.id,  
             user_id=request.user_id 
         )
         
@@ -138,11 +163,10 @@ async def chat_endpoint(request: ChatRequest):
         if not final_text:
             return {"response": "The agent processed the request but returned an empty stream."}
             
-        # Return both the response and the active session ID so your client application 
-        # (like a front-end or a Zoom chatbot) can pass it back on the next turn.
+        # Return the verified string ID property back out to your React app
         return {
             "response": final_text,
-            "session_id": active_session_id
+            "session_id": gcp_session.id
         }
         
     except Exception as e:
